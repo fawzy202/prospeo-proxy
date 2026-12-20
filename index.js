@@ -6,6 +6,16 @@ const crypto = require('crypto');
 const cors = require('cors');
 const admin = require('firebase-admin');
 const Stripe = require('stripe');
+const { beat } = require('./heartbeat'); // Smucci AI Hub monitoring (no-op without AI_HUB_URL / AI_HUB_SECRET)
+
+// Activity counters, reported to the AI Hub dashboard every 10 minutes as agent "lead_hunt".
+const hub = { searches: 0, reveals: 0, errors: 0, lastError: '' };
+function reportToHub() {
+  const count = hub.searches + hub.reveals, errors = hub.errors;
+  const message = errors ? 'Last error: ' + hub.lastError : `alive · ${hub.searches} searches, ${hub.reveals} reveals`;
+  hub.searches = 0; hub.reveals = 0; hub.errors = 0; hub.lastError = '';
+  beat('lead_hunt', { status: errors ? 'error' : 'ok', message, count, errors });
+}
 
 const PROSPEO_KEY = process.env.PROSPEO_API_KEY;
 const STRIPE_KEY = process.env.STRIPE_SECRET_KEY;
@@ -180,6 +190,7 @@ async function prospeo(path, body) {
 const handleErr = (res, e) => {
   if (e.code === 'NO_CREDITS') return fail(res, 402, 'NO_CREDITS', 'Not enough credits. Please top up.');
   console.error(e);
+  hub.errors++; hub.lastError = String(e.message || e).slice(0, 200);
   return fail(res, 500, 'SERVER_ERROR', e.message || 'Server error');
 };
 
@@ -303,6 +314,7 @@ app.post('/api/search', requireAuth, requireVerified, rateLimit, async (req, res
     d._charged = 1;
     maskResults(d);
     await applyRevealed(uid, d);   // contacts THIS user already paid for stay visible
+    hub.searches++;
     res.json(d);
   } catch (e) {
     if (reserved) await refund(uid, 1).catch(() => {});
@@ -367,6 +379,7 @@ app.post('/api/enrich', requireAuth, requireVerified, rateLimit, async (req, res
     if (!gotPhone && havePhone) merged.mobile = saved.mobile;
     if (d.response) d.response.person = merged; else d.person = merged;
     d._charged = charge;
+    hub.reveals++;
     res.json(d);
   } catch (e) {
     if (reservedAmount) await refund(uid, reservedAmount).catch(() => {});
@@ -545,4 +558,8 @@ app.get('/api/account', requireAuth, requireAdmin, async (req, res) => {
 });
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log('LeadHunt API on port ' + PORT));
+app.listen(PORT, () => {
+  console.log('LeadHunt API on port ' + PORT);
+  beat('lead_hunt', { message: 'started' });
+  setInterval(reportToHub, 10 * 60 * 1000);
+});
